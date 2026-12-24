@@ -794,7 +794,7 @@ func (e *compiledSuperBracketExpr) emitUnary(prepare, body func(), postfix, putO
 	if !putOnStack {
 		e.c.emitLoadThis()
 		e.member.emitGetter(true)
-		e.c.emit(loadSuper, dupLast(3), getElemRecv)
+		e.c.emit(loadSuper, getElemRecvKeepKey)
 		body()
 		e.addSrcMap()
 		if e.c.scope.strict {
@@ -806,7 +806,7 @@ func (e *compiledSuperBracketExpr) emitUnary(prepare, body func(), postfix, putO
 		if !postfix {
 			e.c.emitLoadThis()
 			e.member.emitGetter(true)
-			e.c.emit(loadSuper, dupLast(3), getElemRecv)
+			e.c.emit(loadSuper, getElemRecvKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -821,7 +821,7 @@ func (e *compiledSuperBracketExpr) emitUnary(prepare, body func(), postfix, putO
 			e.c.emit(loadUndef)
 			e.c.emitLoadThis()
 			e.member.emitGetter(true)
-			e.c.emit(loadSuper, dupLast(3), getElemRecv)
+			e.c.emit(loadSuper, getElemRecvKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -1043,7 +1043,7 @@ func (e *compiledBracketExpr) emitUnary(prepare, body func(), postfix, putOnStac
 	if !putOnStack {
 		e.left.emitGetter(true)
 		e.member.emitGetter(true)
-		e.c.emit(dupLast(2), getElem)
+		e.c.emit(getElemKeepKey)
 		body()
 		e.addSrcMap()
 		if e.c.scope.strict {
@@ -1055,7 +1055,7 @@ func (e *compiledBracketExpr) emitUnary(prepare, body func(), postfix, putOnStac
 		if !postfix {
 			e.left.emitGetter(true)
 			e.member.emitGetter(true)
-			e.c.emit(dupLast(2), getElem)
+			e.c.emit(getElemKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -1070,7 +1070,7 @@ func (e *compiledBracketExpr) emitUnary(prepare, body func(), postfix, putOnStac
 			e.c.emit(loadUndef)
 			e.left.emitGetter(true)
 			e.member.emitGetter(true)
-			e.c.emit(dupLast(2), getElem)
+			e.c.emit(getElemKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -1806,7 +1806,9 @@ func (e *compiledClassLiteral) processClassKey(expr ast.Expression) (privateName
 type clsElement struct {
 	key         unistring.String
 	privateName *privateName
-	initializer compiledExpr
+	// initializer is compiled later, in the funcClsInit scope created by
+	// compileFieldsAndStaticBlocks, so that super has the class home object.
+	initializer ast.Expression
 	body        *compiledFunctionLiteral
 	computed    bool
 }
@@ -1952,9 +1954,7 @@ func (e *compiledClassLiteral) emitGetter(putOnStack bool) {
 		case *ast.FieldDefinition:
 			privateName, key, computed := e.processClassKey(elt.Key)
 			var el clsElement
-			if elt.Initializer != nil {
-				el.initializer = e.c.compileExpression(elt.Initializer)
-			}
+			el.initializer = elt.Initializer
 			el.computed = computed
 			if computed {
 				if elt.Static {
@@ -2180,11 +2180,18 @@ func (e *compiledClassLiteral) compileFieldsAndStaticBlocks(elements []clsElemen
 				e.c.emit(loadComputedKey(valIdx))
 				valIdx++
 			}
+			named := false
 			if init := elt.initializer; init != nil {
+				// Compile here rather than at class-definition time so super
+				// resolves against this initializer's home object.
+				compiled := e.c.compileExpression(init)
 				if !elt.computed {
-					e.c.emitNamedOrConst(init, elt.key)
+					e.c.emitNamedOrConst(compiled, elt.key)
 				} else {
-					e.c.emitExpr(init, true)
+					if fn, ok := compiled.(*compiledFunctionLiteral); ok {
+						named = fn.name == nil
+					}
+					e.c.emitExpr(compiled, true)
 				}
 			} else {
 				e.c.emit(loadUndef)
@@ -2194,7 +2201,11 @@ func (e *compiledClassLiteral) compileFieldsAndStaticBlocks(elements []clsElemen
 					idx: elt.privateName.idx,
 				})
 			} else if elt.computed {
-				e.c.emit(defineProp{})
+				if named {
+					e.c.emit(definePropNamed)
+				} else {
+					e.c.emit(defineProp{})
+				}
 			} else {
 				e.c.emit(definePropKeyed(elt.key))
 			}
@@ -3403,9 +3414,9 @@ func (c *compiler) emitObjectPattern(pattern *ast.ObjectPattern, emitAssign func
 		}
 	}
 	if pattern.Rest != nil {
-		emitAssign(c.compileExpression(pattern.Rest), c.compileEmitterExpr(func() {
+		c.emitAssign(pattern.Rest, c.compileEmitterExpr(func() {
 			c.emit(copyRest)
-		}, pattern.Rest.Idx0()))
+		}, pattern.Rest.Idx0()), emitAssign)
 		c.emit(pop)
 	}
 	if !putOnStack {

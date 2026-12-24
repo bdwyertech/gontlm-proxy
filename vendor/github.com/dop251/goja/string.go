@@ -44,6 +44,9 @@ var (
 	stringObjectNull      String = asciiString("[object Null]")
 	stringObjectUndefined String = asciiString("[object Undefined]")
 	stringInvalidDate     String = asciiString("Invalid Date")
+
+	stringValueLength Value = asciiString("length")
+	stringValueName   Value = asciiString("name")
 )
 
 type utf16Reader interface {
@@ -152,19 +155,28 @@ func stringValueFromRaw(raw unistring.String) String {
 
 func (s *stringObject) init() {
 	s.baseObject.init()
-	s.setLength()
+	if s.value != nil {
+		s.setLength(s.value.Length())
+	} else {
+		s.setLength(0)
+	}
 }
 
-func (s *stringObject) setLength() {
-	if s.value != nil {
-		s.length = s.value.Length()
-	}
+func (s *stringObject) setLength(length int) {
+	s.length = length
 	s.lengthProp.value = intToValue(int64(s.length))
 	s._put("length", &s.lengthProp)
 }
 
 func (s *stringObject) hasAndGetStr(name unistring.String, receiver Value) (Value, bool) {
 	return s.hasAndGetOwnStr(name, s.getOwnPropStr(name), receiver)
+}
+
+func (s *stringObject) hasAndGetIdx(idx valueInt, receiver Value) (Value, bool) {
+	if i := int64(idx); i >= 0 && i < int64(s.length) {
+		return s._getIdx(int(i)), true
+	}
+	return s.baseObject.hasAndGetStr(idx.string(), receiver)
 }
 
 func (s *stringObject) getStr(name unistring.String, receiver Value) Value {

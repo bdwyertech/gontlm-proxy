@@ -2,11 +2,13 @@ package syntax
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -396,36 +398,21 @@ func (c *CharSet) prepareASCIIBitmap() {
 }
 
 func (c *CharSet) charInCategories(ch rune) bool {
+	// Categories form a union. A rune that fails to match a negated category
+	// can still match a later member.
 	for _, ct := range c.categories {
-		if ct.set != nil {
-			if ct.set.Contains(ch) != ct.Negate {
-				return true
-			}
-			// Each category contributes to a union. Failure to match one
-			// property must not prevent a later property from matching.
-			continue
+		var inCategory bool
+		switch {
+		case ct.set != nil:
+			inCategory = ct.set.Contains(ch)
+		case ct.Cat == SpaceCategoryText:
+			inCategory = unicode.IsSpace(ch)
+		case ct.Cat == WordCategoryText:
+			inCategory = IsWordChar(ch)
+		default:
+			inCategory = unicode.Is(ct.table, ch)
 		}
-		// special categories...then unicode
-		if ct.Cat == SpaceCategoryText {
-			if unicode.IsSpace(ch) {
-				// we found a space so we're done
-				// negate means this is a "bad" thing
-				return !ct.Negate
-			} else if ct.Negate {
-				return true
-			}
-		} else if ct.Cat == WordCategoryText {
-			if IsWordChar(ch) {
-				return !ct.Negate
-			} else if ct.Negate {
-				return true
-			}
-		} else if unicode.Is(ct.table, ch) {
-			// if we're in this unicode category then we're done
-			// if negate=true on this category then we "failed" our test
-			// otherwise we're good that we found it
-			return !ct.Negate
-		} else if ct.Negate {
+		if inCategory != ct.Negate {
 			return true
 		}
 	}
@@ -773,13 +760,37 @@ func (c *CharSet) addCategory(categoryName string, negate, caseInsensitive bool)
 	}
 
 	if caseInsensitive && (categoryName == "Ll" || categoryName == "Lu" || categoryName == "Lt") {
-		// when RegexOptions.IgnoreCase is specified then {Ll} {Lu} and {Lt} cases should all match
-		c.addCategories(
-			Category{Cat: "Ll", Negate: negate},
-			Category{Cat: "Lu", Negate: negate},
-			Category{Cat: "Lt", Negate: negate})
+		// LC groups all three cased letter categories so \P complements them together.
+		categoryName = "LC"
 	}
 	c.addCategories(Category{Cat: categoryName, Negate: negate})
+}
+
+// minFold and maxFold bound the runes that participate in any Unicode simple
+// case fold: unicode.SimpleFold(r) == r for every r outside [minFold, maxFold].
+// Ported from Go's regexp/syntax (appendFoldedRange, parse.go) — TestFoldConstants
+// in charclass_test.go checks these against the live unicode tables, so this
+// doesn't silently rot across a future Unicode version.
+const (
+	minFold rune = 0x0041
+	maxFold rune = 0x1E943
+)
+
+// coversFoldWindow reports whether a and b together contain every rune in
+// [minFold, maxFold].
+func coversFoldWindow(a, b []SingleRange) bool {
+	all := slices.Concat(a, b)
+	slices.SortFunc(all, func(x, y SingleRange) int { return cmp.Compare(x.First, y.First) })
+	next := minFold
+	for _, r := range all {
+		if r.First > next {
+			break
+		}
+		if r.Last >= next {
+			next = r.Last + 1
+		}
+	}
+	return next > maxFold
 }
 
 // Adds to the class any case-equivalence versions of characters already
@@ -792,10 +803,29 @@ func (c *CharSet) addCaseEquivalences(options RegexOptions) {
 	rangeCount := len(c.ranges)
 	for i := 0; i < rangeCount; i++ {
 		r := c.ranges[i]
-		// For a single range that's in the set, adds any additional ranges
-		// necessary to ensure that lowercase equivalents are also included.
-		for i := r.First; i <= r.Last; i++ {
-			equiv := tryFindCaseEquivalences(i, options)
+		lo, hi := r.First, r.Last
+
+		// Optimizations ported from Go's regexp/syntax.appendFoldedRange: no
+		// rune outside [minFold, maxFold] has a case equivalent, so a range
+		// entirely outside that window contributes nothing, and a range that
+		// already spans the window can't gain anything folding would add.
+		if lo <= minFold && hi >= maxFold {
+			continue
+		}
+		if hi < minFold || lo > maxFold {
+			continue
+		}
+		if lo < minFold {
+			lo = minFold
+		}
+		if hi > maxFold {
+			hi = maxFold
+		}
+
+		// For the (now bounded) range, add any additional ranges necessary
+		// to ensure that case equivalents are also included.
+		for ch := lo; ch <= hi; ch++ {
+			equiv := tryFindCaseEquivalences(ch, options)
 			for _, eq := range equiv {
 				c.ranges = append(c.ranges, SingleRange{First: eq, Last: eq})
 			}
@@ -877,6 +907,28 @@ func ecmaWordClass(options RegexOptions, negate bool) *CharSet {
 	return &set
 }
 
+// re2FoldedWordRanges returns the ranges of RE2's \w with IgnoreCase: the ASCII
+// word characters and everything they fold to, which includes U+017F and
+// U+212A. The result is shared and must not be modified.
+var re2FoldedWordRanges = sync.OnceValue(func() []SingleRange {
+	set := ECMAWordClass().Copy()
+	set.addCaseEquivalences(RE2 | IgnoreCase)
+	return set.ranges
+})
+
+// addRE2FoldedWord adds \w, or its complement for \W and [:^word:], with
+// IgnoreCase. The ranges are already closed under case folding, so the caller
+// must not fold them again. The complement is added as ranges, not with the
+// negate flag, so the set can still be merged with others in an alternation.
+func (c *CharSet) addRE2FoldedWord(negate bool) {
+	ranges := re2FoldedWordRanges()
+	if negate {
+		c.addRanges(appendECMAComplement(nil, ranges))
+	} else {
+		c.addRanges(ranges)
+	}
+}
+
 func (c *CharSet) addSubtraction(sub *CharSet) {
 	c.sub = sub
 }
@@ -901,7 +953,7 @@ func (c *CharSet) addNamedASCII(name string, negate bool) bool {
 	case "cntrl":
 		rs = []SingleRange{{0, 0x1f}, {0x7f, 0x7f}}
 	case "digit":
-		c.addDigit(false, negate)
+		rs = []SingleRange{{'0', '9'}}
 	case "graph":
 		rs = []SingleRange{{'!', '~'}}
 	case "lower":
@@ -911,7 +963,7 @@ func (c *CharSet) addNamedASCII(name string, negate bool) bool {
 	case "punct": //[!-/:-@[-`{-~]
 		rs = []SingleRange{{'!', '/'}, {':', '@'}, {'[', '`'}, {'{', '~'}}
 	case "space":
-		c.addSpace(true, false, negate)
+		rs = []SingleRange{{'\t', '\r'}, {' ', ' '}}
 	case "upper":
 		rs = []SingleRange{{'A', 'Z'}}
 	case "word":
@@ -1545,6 +1597,9 @@ func (c CharSet) GetIfNRanges(n int) []SingleRange {
 	return nil
 }
 
+// GetIfOnlyUnicodeCategories describes sets that can be matched by a union of
+// Unicode tables with optional negation of the result. It returns nil if the
+// set cannot be represented this way.
 func (c *CharSet) GetIfOnlyUnicodeCategories() (cats []Category, negate bool) {
 	if c.sub != nil {
 		return nil, false
@@ -1552,23 +1607,21 @@ func (c *CharSet) GetIfOnlyUnicodeCategories() (cats []Category, negate bool) {
 	if len(c.ranges) > 0 {
 		return nil, false
 	}
-	// all cats need to be rationalized to the same negation or not
 	if len(c.categories) == 0 {
 		return nil, false
 	}
 
 	neg := c.categories[0].Negate
+	if neg && len(c.categories) > 1 {
+		// A union of complements would require negating an intersection.
+		return nil, false
+	}
 	for _, cat := range c.categories {
 		if neg != cat.Negate || cat.Cat == SpaceCategoryText || cat.Cat == WordCategoryText || cat.set != nil {
-			// negate some and not others...a problem
-			// or one of our non-unicode categories
 			return nil, false
 		}
 	}
 
-	// tell the caller to negate if either all the categories
-	// are negated or the set as a whole is negated, but not
-	// both
 	cats = make([]Category, len(c.categories))
 	for i, cat := range c.categories {
 		cats[i] = cat.Category

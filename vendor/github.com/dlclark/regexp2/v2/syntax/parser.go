@@ -22,6 +22,10 @@ const (
 	ECMAScript              RegexOptions = 0x0100 // "e"
 	RE2                     RegexOptions = 0x0200 // RE2 compat mode
 	Unicode                 RegexOptions = 0x0400 // "u"
+
+	// ungreedy is RE2's "U" flag, which swaps greedy and lazy quantifiers.
+	// It is only set from inside a pattern in RE2 mode.
+	ungreedy RegexOptions = 0x0800
 )
 
 func optionFromCode(ch rune) RegexOptions {
@@ -109,6 +113,7 @@ const (
 	ErrUnterminatedBracket        = "unterminated [] set"
 	ErrSubtractionMustBeLast      = "a subtraction must be the last element in a character class"
 	ErrReversedCharRange          = "[%c-%c] range in reverse order"
+	ErrLoneBracket                = "lone %c must be escaped"
 )
 
 func (e ErrorCode) String() string {
@@ -649,6 +654,9 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 				if isStopperX(ch) && (ch != '{' || p.isTrueQuantifier()) {
 					break
 				}
+				if err := p.checkECMAUnicodeLoneBracket(ch); err != nil {
+					return nil, err
+				}
 				p.moveRight(1)
 			}
 		} else {
@@ -656,6 +664,9 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 				ch = p.rightChar(0)
 				if isSpecial(ch) && (ch != '{' || p.isTrueQuantifier()) {
 					break
+				}
+				if err := p.checkECMAUnicodeLoneBracket(ch); err != nil {
+					return nil, err
 				}
 				p.moveRight(1)
 			}
@@ -704,7 +715,12 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 			if err != nil {
 				return nil, err
 			}
-			p.addUnitSet(cc)
+			if p.useOptionI() && p.useRE2() && !p.useOptionE() {
+				// Already folded, so the node must not fold it again.
+				p.unit = newRegexNodeSet(NtSet, p.options&^IgnoreCase, cc)
+			} else {
+				p.addUnitSet(cc)
+			}
 
 		case '(':
 			if p.useRE2() && p.charsRight() >= 3 && p.rightChar(0) == '?' && p.rightChar(1) == 'P' && p.rightChar(2) == '=' {
@@ -905,6 +921,10 @@ func (p *parser) scanRegex() (*RegexNode, error) {
 
 			if min > max {
 				return nil, p.getErr(ErrInvalidRepeatSize)
+			}
+
+			if p.options&ungreedy != 0 && !possessive {
+				lazy = !lazy
 			}
 
 			p.addConcatenate3(lazy, possessive, min, max)
@@ -1401,8 +1421,9 @@ func (p *parser) scanGroupOpen() (*RegexNode, error) {
 			p.moveLeft()
 
 			nt = NtGroup
-			// disallow options in the children of a testgroup node
-			if p.group.T != NtExprCond {
+			// disallow options in the condition of a testgroup node, but allow
+			// them in its branches, which come after the condition is added
+			if p.group.T != NtExprCond || len(p.group.Children) > 0 {
 				p.scanOptions()
 			}
 			if p.charsRight() == 0 {
@@ -1427,6 +1448,20 @@ BreakRecognize:
 	// break Recognize comes here
 
 	return nil, p.getErr(ErrUnrecognizedGrouping, string(p.pattern[start:p.textpos()]))
+}
+
+// re2WordNode returns the node for \w or \W in RE2 mode.
+func (p *parser) re2WordNode(negate bool) *RegexNode {
+	if !p.useOptionI() {
+		if negate {
+			return newRegexNodeSet(NtSet, p.options, NotECMAWordClass())
+		}
+		return newRegexNodeSet(NtSet, p.options, ECMAWordClass())
+	}
+	// Already folded, so the node must not fold it again.
+	set := &CharSet{}
+	set.addRE2FoldedWord(negate)
+	return newRegexNodeSet(NtSet, p.options&^IgnoreCase, set)
 }
 
 // scans backslash specials and basics
@@ -1485,7 +1520,7 @@ func (p *parser) scanBackslash(scanOnly bool) (*RegexNode, error) {
 			return newRegexNodeSet(NtSet, p.options, ecmaWordClass(p.options, false)), nil
 		}
 		if p.useRE2() {
-			return newRegexNodeSet(NtSet, p.options, ECMAWordClass()), nil
+			return p.re2WordNode(false), nil
 		}
 		return newRegexNodeSet(NtSet, p.options, WordClass()), nil
 
@@ -1495,7 +1530,7 @@ func (p *parser) scanBackslash(scanOnly bool) (*RegexNode, error) {
 			return newRegexNodeSet(NtSet, p.options, ecmaWordClass(p.options, true)), nil
 		}
 		if p.useRE2() {
-			return newRegexNodeSet(NtSet, p.options, NotECMAWordClass()), nil
+			return p.re2WordNode(true), nil
 		}
 		return newRegexNodeSet(NtSet, p.options, NotWordClass()), nil
 
@@ -1732,6 +1767,29 @@ func (p *parser) scanBasicBackslash(scanOnly bool) (*RegexNode, error) {
 	return newRegexNodeCh(NtOne, p.options, ch), nil
 }
 
+// isECMAUnicodeIdentityEscape reports whether \ch is accepted as an identity
+// escape in an ECMAScript Unicode pattern. ECMA-262 allows a SyntaxCharacter
+// or '/' (https://tc39.es/ecma262/#prod-IdentityEscape).
+func isECMAUnicodeIdentityEscape(ch rune) bool {
+	switch ch {
+	case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
+		return true
+	}
+	return false
+}
+
+// checkECMAUnicodeLoneBracket returns an error if ch, about to be scanned as
+// a literal, is a ']', '{' or '}' that ECMAScript Unicode patterns reject.
+// Annex B lets other modes match them literally, but with the Unicode flag
+// they must be escaped and '{' may only start a complete quantifier
+// (https://tc39.es/ecma262/#prod-PatternCharacter).
+func (p *parser) checkECMAUnicodeLoneBracket(ch rune) error {
+	if (ch == ']' || ch == '{' || ch == '}') && p.useOptionE() && p.useOptionU() {
+		return p.getErr(ErrLoneBracket, ch)
+	}
+	return nil
+}
+
 // Scans X for \p{X} or \P{X}
 func (p *parser) parseProperty() (string, error) {
 	// RE2 and PCRE supports \pX syntax (no {} and only 1 letter unicode cats supported)
@@ -1784,13 +1842,21 @@ func (p *parser) parseProperty() (string, error) {
 func (p *parser) typeFromCode(ch rune) NodeType {
 	switch ch {
 	case 'b':
+		// ECMAScript wins when both options are set, as for \w.
 		if p.useOptionE() {
 			return NtECMABoundary
+		}
+		// RE2 boundaries are always ASCII, even with IgnoreCase and Unicode.
+		if p.useRE2() {
+			return NtASCIIBoundary
 		}
 		return NtBoundary
 	case 'B':
 		if p.useOptionE() {
 			return NtNonECMABoundary
+		}
+		if p.useRE2() {
+			return NtNonASCIIBoundary
 		}
 		return NtNonboundary
 	case 'A':
@@ -1951,8 +2017,16 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 	var quoted []rune
 
 	var cc *CharSet
+	// In RE2 mode with IgnoreCase the members are folded here, and \w, \W and
+	// [:word:] go into folded, which is already folded and must not be folded
+	// again. That includes the complements, whose case-folded members would
+	// otherwise bring back s, k, U+017F and U+212A.
+	var folded *CharSet
 	if !scanOnly {
 		cc = &CharSet{}
+		if caseInsensitive && p.useRE2() && !p.useOptionE() {
+			folded = &CharSet{}
+		}
 	}
 
 	if p.charsRight() > 0 && p.rightChar(0) == '^' {
@@ -2015,6 +2089,8 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 					case 'W', 'w':
 						if p.useOptionE() {
 							cc.addRanges(ecmaWordClass(p.options, ch == 'W').ranges)
+						} else if folded != nil {
+							folded.addRE2FoldedWord(ch == 'W')
 						} else {
 							cc.addWord(p.useRE2(), ch == 'W')
 						}
@@ -2093,7 +2169,17 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 				if !scanOnly && p.useRE2() {
 					// look up the name since these are valid for RE2
 					// add the group based on the name
-					if ok := cc.addNamedASCII(nm, negate); !ok {
+					if folded != nil && nm == "word" {
+						folded.addRE2FoldedWord(negate)
+					} else if folded != nil && negate && nm != "digit" && nm != "space" {
+						// Fold the positive class, then complement it.
+						var positive CharSet
+						if !positive.addNamedASCII(nm, false) {
+							return nil, p.getErr(ErrInvalidCharRange)
+						}
+						positive.addCaseEquivalences(RE2 | IgnoreCase)
+						folded.addRanges(appendECMAComplement(nil, positive.ranges))
+					} else if ok := cc.addNamedASCII(nm, negate); !ok {
 						return nil, p.getErr(ErrInvalidCharRange)
 					}
 				}
@@ -2183,7 +2269,17 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 	}
 
 	if !scanOnly && caseInsensitive && !p.useOptionE() {
-		cc.addLowercase()
+		if folded != nil {
+			// Go folds the class with simple case folding only. addLowercase
+			// also maps U+0130 to i. Folding is skipped if the result will
+			// hold every rune that has a fold anyway.
+			if len(folded.ranges) == 0 || !coversFoldWindow(cc.ranges, folded.ranges) {
+				cc.addCaseEquivalences(RE2 | IgnoreCase)
+			}
+			cc.addRanges(folded.ranges)
+		} else {
+			cc.addLowercase()
+		}
 	}
 
 	return cc, nil
@@ -2230,6 +2326,9 @@ func (p *parser) scanOptions() {
 			off = false
 		default:
 			option := optionFromCode(ch)
+			if ch == 'U' && p.useRE2() && !p.useOptionE() {
+				option = ungreedy
+			}
 			if option == 0 || isOnlyTopOption(option) {
 				return
 			}
@@ -2266,13 +2365,15 @@ func (p *parser) scanCharEscape(inClass bool) (r rune, err error) {
 
 	switch ch {
 	case 'x':
-		// support for \x{HEX} syntax from Perl and PCRE
-		if p.charsRight() > 0 && p.rightChar(0) == '{' {
-			if p.useOptionE() {
-				return ch, nil
-			}
+		// support for \x{HEX} syntax from Perl and PCRE; ECMAScript has no
+		// braced form, so there \x{ falls through to a failed two-digit scan
+		if p.charsRight() > 0 && p.rightChar(0) == '{' && !p.useOptionE() {
 			p.moveRight(1)
 			return p.scanHexUntilBrace()
+		} else if p.useOptionE() && !p.useOptionU() && !p.hasHexDigits(2) {
+			// Annex B: \x without two hex digits is a literal 'x'. Check
+			// before scanning so this valid case doesn't allocate an error.
+			return ch, nil
 		} else {
 			r, err = p.scanHex(2)
 		}
@@ -2299,14 +2400,20 @@ func (p *parser) scanCharEscape(inClass bool) (r rune, err error) {
 			}
 		}
 	case 'a':
-		if p.useOptionE() && !p.useOptionU() {
+		if p.useOptionE() {
+			if p.useOptionU() {
+				return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+			}
 			return ch, nil
 		}
 		return '\u0007', nil
 	case 'b':
 		return '\b', nil
 	case 'e':
-		if p.useOptionE() && !p.useOptionU() {
+		if p.useOptionE() {
+			if p.useOptionU() {
+				return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+			}
 			return ch, nil
 		}
 		return '\u001B', nil
@@ -2330,6 +2437,12 @@ func (p *parser) scanCharEscape(inClass bool) (r rune, err error) {
 			return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
 		}
 		if !p.useOptionE() && !p.useRE2() && IsWordChar(ch) {
+			return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
+		}
+		if p.useOptionE() && p.useOptionU() && !isECMAUnicodeIdentityEscape(ch) {
+			// Annex B's IdentityEscape does not apply with the Unicode flag:
+			// only syntax characters and '/' can be escaped. An escaped '-'
+			// inside a class is handled by the class scanner.
 			return 0, p.getErr(ErrUnrecognizedEscape, string(ch))
 		}
 		return ch, nil
@@ -2430,6 +2543,20 @@ func (p *parser) scanHexUntilBrace() (rune, error) {
 }
 
 // Scans exactly c hex digits (c=2 for \xFF, c=4 for \uFFFF)
+// hasHexDigits reports whether the next c characters are hex digits,
+// without moving the cursor.
+func (p *parser) hasHexDigits(c int) bool {
+	if p.charsRight() < c {
+		return false
+	}
+	for i := 0; i < c; i++ {
+		if hexDigit(p.rightChar(i)) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *parser) scanHex(c int) (rune, error) {
 
 	i := 0
@@ -2869,7 +2996,7 @@ func isQuantifier(ch rune) bool {
 // Returns false for assertions, which cannot be quantified in ECMAScript except for lookaheads without the Unicode option.
 func (p *parser) isECMAQuantifiable(n *RegexNode) bool {
 	switch n.T {
-	case NtBol, NtEol, NtBeginning, NtEndZ, NtEnd, NtBoundary, NtNonboundary, NtECMABoundary, NtNonECMABoundary:
+	case NtBol, NtEol, NtBeginning, NtEndZ, NtEnd, NtBoundary, NtNonboundary, NtECMABoundary, NtASCIIBoundary, NtNonECMABoundary, NtNonASCIIBoundary:
 		return false
 	case NtPosLook, NtNegLook:
 		return n.Options&RightToLeft == 0 && !p.useOptionU()

@@ -1191,6 +1191,11 @@ func (a *typedArrayObject) hasAndGetStr(name unistring.String, receiver Value) (
 	return a.hasAndGetOwnStr(name, a.baseObject.getOwnPropStr(name), receiver)
 }
 
+func (a *typedArrayObject) hasAndGetIdx(idx valueInt, receiver Value) (Value, bool) {
+	v := a._getIdx(toIntClamp(int64(idx)))
+	return v, v != nil
+}
+
 func (a *typedArrayObject) getStr(name unistring.String, receiver Value) Value {
 	idx, ok := strToIntNum(name)
 	if ok {
@@ -1215,12 +1220,19 @@ func (a *typedArrayObject) isValidIntegerIndex(idx int) bool {
 	return false
 }
 
-func (a *typedArrayObject) _putIdx(idx int, v Value) {
+func (a *typedArrayObject) isBigInt() bool {
 	switch a.typedArray.(type) {
 	case *bigInt64Array, *bigUint64Array:
+		return true
+	}
+	return false
+}
+
+func (a *typedArrayObject) _putIdx(idx int, v Value) {
+	if a.isBigInt() {
 		v = toBigInt(v)
-	default:
-		v = v.ToNumber()
+	} else {
+		v = toNumberValue(v)
 	}
 	if a.isValidIntegerIndex(idx) {
 		a.typedArray.set(idx+a.offset, v)
