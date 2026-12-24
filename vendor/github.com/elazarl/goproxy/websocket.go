@@ -2,17 +2,43 @@ package goproxy
 
 import (
 	"bufio"
-	"crypto/tls"
+	"bytes"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
+var errCopyDone = errors.New("hijacked connection copy complete")
+
 func headerContains(header http.Header, name string, value string) bool {
-	for _, v := range header[name] {
-		for _, s := range strings.Split(v, ",") {
-			if strings.EqualFold(value, strings.TrimSpace(s)) {
+	for key, values := range header {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, v := range values {
+			for _, s := range strings.Split(v, ",") {
+				if strings.EqualFold(value, strings.TrimSpace(s)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasHeader reports whether header contains a non-empty value for name. It
+// iterates over keys instead of using header.Values so it also works with
+// PreventCanonicalization, which leaves header keys in their original case.
+func hasHeader(header http.Header, name string) bool {
+	for key, values := range header {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, v := range values {
+			if strings.TrimSpace(v) != "" {
 				return true
 			}
 		}
@@ -20,116 +46,135 @@ func headerContains(header http.Header, name string, value string) bool {
 	return false
 }
 
-func isWebSocketRequest(r *http.Request) bool {
-	return headerContains(r.Header, "Connection", "upgrade") &&
-		headerContains(r.Header, "Upgrade", "websocket")
+func isProtocolSwitchHeader(header http.Header) bool {
+	return hasHeader(header, "Upgrade") &&
+		headerContains(header, "Connection", "Upgrade")
 }
 
-func (proxy *ProxyHttpServer) serveWebsocketTLS(ctx *ProxyCtx, w http.ResponseWriter, req *http.Request, tlsConfig *tls.Config, clientConn *tls.Conn) {
-	targetURL := url.URL{Scheme: "wss", Host: req.URL.Host, Path: req.URL.Path}
-
-	// Connect to upstream
-	conn, err := proxy.connectDial(ctx, "tcp", targetURL.Host)
-	if err != nil {
-		ctx.Warnf("Error dialing target site: %v", err)
-		return
-	}
-	defer conn.Close()
-	// Upgrade Connection to TLS
-	targetConn := tls.Client(conn, tlsConfig)
-	if err := targetConn.Handshake(); err != nil {
-		ctx.Warnf("Websocket TLS Handshake error: %v", err)
-		return
-	}
-	// TLS Certificate Validation
-	if !tlsConfig.InsecureSkipVerify {
-		desired := targetURL.Hostname()
-		if err := targetConn.VerifyHostname(desired); err != nil {
-			ctx.Warnf("Websocket TLS VerifyHostname error: %v, %v", desired, err)
-			return
-		}
-	}
-
-	// Perform handshake
-	if err := proxy.websocketHandshake(ctx, req, targetConn, clientConn); err != nil {
-		ctx.Warnf("Websocket handshake error: %v", err)
-		return
-	}
-
-	// Proxy wss connection
-	proxy.proxyWebsocket(ctx, targetConn, clientConn)
+func isProtocolSwitchResponse(resp *http.Response) bool {
+	return resp != nil &&
+		resp.StatusCode == http.StatusSwitchingProtocols &&
+		isProtocolSwitchHeader(resp.Header)
 }
 
-func (proxy *ProxyHttpServer) serveWebsocket(ctx *ProxyCtx, w http.ResponseWriter, req *http.Request) {
-	targetURL := url.URL{Scheme: "ws", Host: req.URL.Host, Path: req.URL.Path}
-
-	targetConn, err := proxy.connectDial(ctx, "tcp", targetURL.Host)
-	if err != nil {
-		ctx.Warnf("Error dialing target site: %v", err)
-		return
+// writeProtocolSwitchHead writes the head of a 101 response. http.Response.Write
+// synthesizes "Content-Length: 0" for bodiless POST/PUT/PATCH responses, which
+// RFC 9110 §8.6 forbids on 1xx responses, so the head is written directly.
+func writeProtocolSwitchHead(w io.Writer, resp *http.Response) error {
+	resp.Header.Del("Content-Length")
+	resp.Header.Del("Transfer-Encoding")
+	resp.Header.Del("Trailer")
+	if _, err := fmt.Fprintf(w, "HTTP/1.1 %03d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode)); err != nil {
+		return err
 	}
-	defer targetConn.Close()
+	if err := resp.Header.Write(w); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\r\n")
+	return err
+}
 
+func (proxy *ProxyHttpServer) hijackConnection(ctx *ProxyCtx, w http.ResponseWriter) (net.Conn, *bufio.Reader, error) {
 	// Connect to Client
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		panic("httpserver does not support hijacking")
 	}
-	clientConn, _, err := hj.Hijack()
+	clientConn, rw, err := hj.Hijack()
 	if err != nil {
 		ctx.Warnf("Hijack error: %v", err)
-		return
+		return nil, nil, err
 	}
-
-	// Perform handshake
-	if err := proxy.websocketHandshake(ctx, req, targetConn, clientConn); err != nil {
-		ctx.Warnf("Websocket handshake error: %v", err)
-		return
-	}
-
-	// Proxy ws connection
-	proxy.proxyWebsocket(ctx, targetConn, clientConn)
+	// rw.Reader still holds any bytes the HTTP server buffered while parsing the
+	// request (e.g. the first WebSocket frame sent in the same write as the
+	// upgrade). The caller must relay them via bufferedClientReader.
+	return clientConn, rw.Reader, nil
 }
 
-func (proxy *ProxyHttpServer) websocketHandshake(ctx *ProxyCtx, req *http.Request, targetSiteConn io.ReadWriter, clientConn io.ReadWriter) error {
-	// write handshake request to target
-	err := req.Write(targetSiteConn)
-	if err != nil {
-		ctx.Warnf("Error writing upgrade request: %v", err)
-		return err
+// bufferedClientReader returns a reader that first replays the bytes already
+// buffered in br by the HTTP request parser, then continues from conn.
+//
+// A client may send its first tunnel or upgrade bytes (a TLS ClientHello, an
+// HTTP/2 preface, or a WebSocket frame) in the same write as the CONNECT or
+// upgrade request. Those bytes are read off the socket into the parser's
+// buffer, so a relay that reads only from conn would strand them. Both the
+// CONNECT tunnel path and the MITM path use this helper.
+//
+// We deliberately replay a copy of the buffered bytes instead of reading through
+// br itself: with PreventCanonicalization enabled, br wraps an io.TeeReader that
+// retains every byte read from it, so relaying the whole session through br
+// would grow that buffer unbounded for the connection's lifetime.
+func bufferedClientReader(br *bufio.Reader, conn io.Reader) io.Reader {
+	if br == nil {
+		return conn
 	}
-
-	targetTLSReader := bufio.NewReader(targetSiteConn)
-
-	// Read handshake response from target
-	resp, err := http.ReadResponse(targetTLSReader, req)
-	if err != nil {
-		ctx.Warnf("Error reading handhsake response  %v", err)
-		return err
+	// Peek never advances the reader, and requesting Buffered() bytes always
+	// succeeds, so this is a snapshot of the currently buffered bytes.
+	buffered, _ := br.Peek(br.Buffered())
+	if len(buffered) == 0 {
+		return conn
 	}
-
-	// Run response through handlers
-	resp = proxy.filterResponse(resp, ctx)
-
-	// Proxy handshake back to client
-	err = resp.Write(clientConn)
-	if err != nil {
-		ctx.Warnf("Error writing handshake response: %v", err)
-		return err
-	}
-	return nil
+	return io.MultiReader(bytes.NewReader(buffered), conn)
 }
 
-func (proxy *ProxyHttpServer) proxyWebsocket(ctx *ProxyCtx, dest io.ReadWriter, source io.ReadWriter) {
-	errChan := make(chan error, 2)
-	cp := func(dst io.Writer, src io.Reader) {
-		_, err := io.Copy(dst, src)
-		ctx.Warnf("Websocket error: %v", err)
-		errChan <- err
-	}
+// proxyUpgradedConn relays bytes between the client and the upstream server.
+// When one direction reaches EOF it half-closes the opposite write side so the
+// peer observes the end of stream, then waits for the other direction. This is
+// required for generic TCP upgrades, where a client may half-close its write
+// side and still expect a response. The client read and write sides are passed
+// separately so the caller can hand over a reader that still holds bytes
+// buffered while parsing the upgrade request (e.g. a client frame that arrived
+// in the same write).
+//
+// This mirrors net/http/httputil.ReverseProxy's switchProtocolCopier: both
+// directions are awaited only when the finished one could half-close its peer.
+// If it could not, the reverse direction has no way to observe EOF and waiting
+// would hang.
+func (proxy *ProxyHttpServer) proxyUpgradedConn(
+	ctx *ProxyCtx,
+	remoteConn io.ReadWriter,
+	clientReader io.Reader,
+	clientWriter io.Writer,
+) {
+	// remoteConn (the 101 response body) and clientWriter both implement
+	// io.Closer. Use them to unblock the opposite direction on copy errors.
+	remoteCloser, _ := remoteConn.(io.Closer)
+	clientCloser, _ := clientWriter.(io.Closer)
 
-	// Start proxying websocket data
-	go cp(dest, source)
-	go cp(source, dest)
-	<-errChan
+	errc := make(chan error, 2)
+	go func() {
+		errc <- relayCopy(ctx, remoteConn, clientReader, remoteCloser, clientCloser)
+	}()
+	go func() {
+		errc <- relayCopy(ctx, clientWriter, remoteConn, clientCloser, remoteCloser)
+	}()
+
+	// A nil error means the destination was half-closed successfully, so the
+	// reverse direction can still make progress: wait for it. A copy error or
+	// a missing CloseWrite aborts the relay.
+	if err := <-errc; err == nil {
+		<-errc //nolint:errcheck
+	}
+}
+
+// relayCopy copies src to dst. On a clean EOF it half-closes dst so the peer
+// observes the end of stream while the reverse direction keeps flowing; on a
+// copy error it fully closes both endpoints to unblock the reverse copy. It
+// returns nil only when dst was half-closed. errCopyDone reports that dst
+// cannot half-close, so the caller must not wait for the reverse direction.
+func relayCopy(ctx *ProxyCtx, dst io.Writer, src io.Reader, dstCloser, srcCloser io.Closer) error {
+	if err := copyOrWarn(ctx, dst, src); err != nil {
+		if dstCloser != nil {
+			_ = dstCloser.Close()
+		}
+		if srcCloser != nil {
+			_ = srcCloser.Close()
+		}
+		return err
+	}
+	cw, ok := dst.(closeWriter)
+	if !ok {
+		return errCopyDone
+	}
+	return cw.CloseWrite()
 }
